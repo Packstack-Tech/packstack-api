@@ -244,7 +244,8 @@ def send_otp(payload: SendOtpPayload):
 class OnboardingProfilePayload(BaseModel):
     # Optional so a malformed draft can never fail the registration itself;
     # this model is validated at the request boundary, outside the helper's
-    # never-raises contract. apply_onboarding skips a nameless profile.
+    # never-raises contract. A nameless profile falls back to the account's
+    # display name (see apply_onboarding).
     name: Optional[str] = None
     weight: Optional[float] = None
     height: Optional[float] = None
@@ -316,11 +317,18 @@ def apply_onboarding(user: User, onboarding: Optional[OnboardingPayload]):
                 "Failed to apply onboarding units for user %s", user.id)
             db.session.rollback()
 
-    name = (onboarding.profile.name or "").strip() if onboarding.profile else ""
-    if not name:
+    payload = onboarding.profile
+    if not payload:
         return None
 
-    payload = onboarding.profile
+    # The name is optional on mobile: Sign in with Apple / Google already
+    # supply one, and App Review rejects asking for it again (Guideline 4,
+    # Sign in with Apple). Fall back to the account's display name, then a
+    # neutral default, so the account always gets its default profile and the
+    # user never lands on the post-sign-in profile form.
+    name = (payload.name or "").strip()
+    if not name:
+        name = (user.display_name or "").strip().split(" ")[0] or "Me"
     try:
         profile = HikerProfile(
             user_id=user.id,
