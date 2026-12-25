@@ -103,6 +103,11 @@ class User(Base):
         DateTime, default=datetime.datetime.utcnow, nullable=False)
     updated_at = Column(TIMESTAMP, server_default=func.now())
 
+    # Emails are unique ignoring case. See migrations/lowercase_emails.sql.
+    __table_args__ = (
+        Index("uq_user_email_lower", func.lower(email), unique=True),
+    )
+
     # Relationships
     avatar = relationship("Image",
                           lazy="select",

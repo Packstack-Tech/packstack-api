@@ -54,6 +54,23 @@ def user_with_profile(user_id):
     ).filter_by(id=user_id).first()
 
 
+def normalize_email(email: str) -> str:
+    """The one form emails are stored and compared in."""
+    return email.strip().lower()
+
+
+def user_by_email(email: str):
+    """The account with this email, ignoring case.
+
+    An exact match wins, so where two accounts differ only by case (possible
+    before migrations/lowercase_emails.sql) the result is predictable.
+    """
+    email = normalize_email(email)
+    return db.session.query(User).filter(
+        func.lower(User.email) == email
+    ).order_by((User.email == email).desc(), User.id).first()
+
+
 OTP_EXPIRY_MINUTES = 10
 APPLE_JWKS_URL = "https://appleid.apple.com/auth/keys"
 APPLE_JWKS_TTL = 3600
@@ -187,7 +204,7 @@ class SendOtpPayload(BaseModel):
 
 @route.post("/send-otp")
 def send_otp(payload: SendOtpPayload):
-    email = payload.email.strip().lower()
+    email = normalize_email(payload.email)
 
     if REVIEW_EMAIL and email == REVIEW_EMAIL.strip().lower():
         return {"sent": True}
@@ -201,7 +218,7 @@ def send_otp(payload: SendOtpPayload):
         if username and len(username) > 15:
             raise HTTPException(400, "Username cannot exceed 15 characters.")
 
-        clash = (User.email == email)
+        clash = (func.lower(User.email) == email)
         if username:
             clash = clash | (func.lower(User.username) == username.lower())
 
@@ -210,7 +227,7 @@ def send_otp(payload: SendOtpPayload):
         if existing:
             raise HTTPException(409, "Email or username is already registered.")
     else:
-        user = db.session.query(User).filter(User.email == email).first()
+        user = user_by_email(email)
         if not user:
             raise HTTPException(404, "No account found with that email.")
 
@@ -401,7 +418,7 @@ class VerifyOtpPayload(BaseModel):
 
 @route.post("/verify-otp")
 def verify_otp(payload: VerifyOtpPayload, response: Response):
-    email = payload.email.strip().lower()
+    email = normalize_email(payload.email)
     otp = payload.otp.strip()
 
     if (
@@ -410,7 +427,7 @@ def verify_otp(payload: VerifyOtpPayload, response: Response):
         and email == REVIEW_EMAIL.strip().lower()
         and otp == REVIEW_OTP.strip()
     ):
-        user = db.session.query(User).filter(User.email == email).first()
+        user = user_by_email(email)
         if not user:
             raise HTTPException(404, "Account not found.")
         user = user_with_profile(user.id)
@@ -436,7 +453,7 @@ def verify_otp(payload: VerifyOtpPayload, response: Response):
         # Reject a taken email regardless; only check the username when the
         # client actually chose one. A generated name is checked as it is
         # drawn, so re-checking it here would be redundant.
-        clash = (User.email == email)
+        clash = (func.lower(User.email) == email)
         if username:
             clash = clash | (func.lower(User.username) == username.lower())
 
@@ -469,7 +486,7 @@ def verify_otp(payload: VerifyOtpPayload, response: Response):
 
         user = new_user
     else:
-        user = db.session.query(User).filter(User.email == email).first()
+        user = user_by_email(email)
         if not user:
             raise HTTPException(404, "Account not found.")
 
@@ -524,15 +541,13 @@ def google_auth(payload: GoogleAuthPayload, response: Response):
     created_profile = None
     is_new_user = False
     google_sub = idinfo["sub"]
-    email = idinfo["email"]
+    email = normalize_email(idinfo["email"])
     name = idinfo.get("name", "")
 
     user = db.session.query(User).filter_by(google_id=google_sub).first()
 
     if not user:
-        user = db.session.query(User).filter(
-            func.lower(User.email) == email.lower()
-        ).first()
+        user = user_by_email(email)
         if user:
             user.google_id = google_sub
             user.email_verified = True
@@ -635,7 +650,7 @@ def apple_auth(payload: AppleAuthPayload, response: Response):
         raise HTTPException(status_code=401, detail="Invalid Apple token.")
 
     apple_sub = decoded["sub"]
-    email = decoded.get("email", "")
+    email = normalize_email(decoded.get("email") or "")
     name = payload.full_name or ""
 
     if not email:
@@ -646,9 +661,7 @@ def apple_auth(payload: AppleAuthPayload, response: Response):
     user = db.session.query(User).filter_by(apple_id=apple_sub).first()
 
     if not user:
-        user = db.session.query(User).filter(
-            func.lower(User.email) == email.lower()
-        ).first()
+        user = user_by_email(email)
         if user:
             user.apple_id = apple_sub
             user.email_verified = True
@@ -874,6 +887,14 @@ SYNCED_PROFILE_FIELDS = ("email", "display_name")
 def update(payload: UserUpdate, user: User = Depends(authenticate)):
     fields = payload.model_dump(exclude_none=True)
     before = {key: getattr(user, key) for key in SYNCED_PROFILE_FIELDS}
+
+    if "email" in fields:
+        fields["email"] = normalize_email(fields["email"])
+        if fields["email"] == normalize_email(user.email):
+            # Settings sends the email with every save; not a change.
+            del fields["email"]
+        elif user_by_email(fields["email"]):
+            raise HTTPException(409, "Email is already registered.")
 
     for key, value in fields.items():
         setattr(user, key, value)
