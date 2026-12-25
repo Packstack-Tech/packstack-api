@@ -24,3 +24,6 @@ uvicorn[standard]
 sentry-sdk>=2.71,<3
 celery[redis]
 anthropic
+# Avatar uploads: DigitalOcean Spaces (S3-compatible) and image processing.
+boto3>=1.36,<2
+Pillow>=11,<13

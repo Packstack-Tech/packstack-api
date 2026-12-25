@@ -2,11 +2,12 @@ import datetime
 import json
 import logging
 import random
+import secrets
 import time
 
 import jwt as pyjwt
 import requests as http_requests
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, File, HTTPException, Response, UploadFile
 from fastapi_sqlalchemy import db
 from sqlalchemy import func, or_
 from sqlalchemy.orm import selectinload
@@ -37,7 +38,8 @@ from utils.resend_email import (
 from utils.user_sync import in_revenuecat
 from tasks.sync_user import enqueue_user_sync, enqueue_revenuecat_forget
 from tasks.ad_conversions import enqueue_ad_conversion
-from utils import ad_conversions
+from utils import ad_conversions, spaces
+from utils.avatar import CONTENT_TYPE, MAX_UPLOAD_BYTES, InvalidImage, render_avatar
 
 logger = logging.getLogger(__name__)
 
@@ -752,7 +754,9 @@ def delete_account(response: Response, user: User = Depends(authenticate)):
         trip_ids = [r[0] for r in db.session.query(Trip.id).filter_by(user_id=user_id)]
         item_ids = [r[0] for r in db.session.query(Item.id).filter_by(user_id=user_id)]
         post_ids = [r[0] for r in db.session.query(Post.id).filter_by(user_id=user_id)]
-        image_ids = [r[0] for r in db.session.query(Image.id).filter_by(user_id=user_id)]
+        images = db.session.query(Image.id, Image.s3_key, Image.s3_key_thumb).filter_by(user_id=user_id).all()
+        image_ids = [i.id for i in images]
+        image_keys = [k for i in images for k in (i.s3_key, i.s3_key_thumb)]
         comment_ids = [r[0] for r in db.session.query(Comment.id).filter_by(user_id=user_id)]
 
         other_comment_filters = []
@@ -883,6 +887,8 @@ def delete_account(response: Response, user: User = Depends(authenticate)):
         logger.exception("Failed to delete account")
         raise HTTPException(500, "Failed to delete account.")
 
+    spaces.delete_files(image_keys)
+
     if known_to_revenuecat:
         enqueue_revenuecat_forget(user_id)
 
@@ -947,3 +953,70 @@ def update(payload: UserUpdate, user: User = Depends(authenticate)):
 @route.get("")
 def fetch(user: User = Depends(authenticate)):
     return user_with_profile(user.id).to_dict()
+
+
+def _drop_avatars(user_id: int, before_id: Optional[int] = None) -> list:
+    """Delete the user's avatar rows (only those older than `before_id`, if
+    given). Returns the file keys to delete once the caller has committed."""
+    query = db.session.query(Image).filter(
+        Image.user_id == user_id, Image.avatar.is_(True))
+    if before_id is not None:
+        query = query.filter(Image.id < before_id)
+    rows = query.all()
+    if rows:
+        ids = [r.id for r in rows]
+        db.session.query(LikeImage).filter(LikeImage.image_id.in_(ids)).delete(synchronize_session=False)
+        db.session.query(Image).filter(Image.id.in_(ids)).delete(synchronize_session=False)
+    return [k for r in rows for k in (r.s3_key, r.s3_key_thumb)]
+
+
+@route.post("/avatar", status_code=201)
+def upload_avatar(file: UploadFile = File(...), user: User = Depends(authenticate)):
+    """Replace the user's avatar. Clients crop and rotate before uploading."""
+    user_id = user.id
+    data = file.file.read(MAX_UPLOAD_BYTES + 1)
+    if len(data) > MAX_UPLOAD_BYTES:
+        raise HTTPException(413, "Image must be 5 MB or smaller.")
+    try:
+        full, thumb = render_avatar(data)
+    except InvalidImage as e:
+        raise HTTPException(400, str(e))
+
+    # A new name every time: the CDN and browsers cache these for good.
+    base = f"user/{user_id}/avatar/{secrets.token_hex(8)}"
+    key, key_thumb = f"{base}.webp", f"{base}-thumb.webp"
+    try:
+        spaces.upload_public(key, full, CONTENT_TYPE)
+        spaces.upload_public(key_thumb, thumb, CONTENT_TYPE)
+    except spaces.StorageError:
+        logger.exception("Avatar upload failed")
+        spaces.delete_files([key, key_thumb])
+        raise HTTPException(502, "Unable to save your photo. Please try again.")
+
+    try:
+        avatar = Image(
+            user_id=user_id, avatar=True, s3_key=key, s3_key_thumb=key_thumb,
+            s3_url=spaces.public_url(key), s3_url_thumb=spaces.public_url(key_thumb))
+        db.session.add(avatar)
+        db.session.flush()
+        old_keys = _drop_avatars(user_id, before_id=avatar.id)
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
+        logger.exception("Failed to save avatar")
+        spaces.delete_files([key, key_thumb])
+        raise HTTPException(500, "Unable to save your photo. Please try again.")
+
+    spaces.delete_files(old_keys)
+    db.session.expire_all()
+    return user_with_profile(user_id).to_dict()
+
+
+@route.delete("/avatar")
+def delete_avatar(user: User = Depends(authenticate)):
+    user_id = user.id
+    keys = _drop_avatars(user_id)
+    db.session.commit()
+    spaces.delete_files(keys)
+    db.session.expire_all()
+    return user_with_profile(user_id).to_dict()

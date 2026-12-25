@@ -18,6 +18,13 @@ JWT_SECRET = os.getenv('JWT_SECRET')
 JWT_ALGORITHM = os.getenv('JWT_ALGORITHM')
 RESEND_API_KEY = os.getenv('RESEND_API_KEY')
 
+# DigitalOcean Spaces (utils/spaces.py). DO_CDN is the public base URL.
+DO_REGION = os.getenv('DO_REGION')
+DO_BUCKET = os.getenv('DO_BUCKET')
+DO_CDN = os.getenv('DO_CDN')
+DO_SPACES_KEY = os.getenv('DO_SPACES_KEY')
+DO_SPACES_SECRET_KEY = os.getenv('DO_SPACES_SECRET_KEY')
+
 GOOGLE_CLIENT_IDS = [
     cid.strip() for cid in os.getenv('GOOGLE_CLIENT_IDS', '').split(',') if cid.strip()
 ]
