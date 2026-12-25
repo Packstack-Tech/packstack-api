@@ -72,12 +72,25 @@ def _serialize_item_public(item):
         "product_url": item.product_url,
         "color": item.color,
         "category_id": item.category_id,
-        "category": item.category,
-        "brand": item.brand,
+        "category": _category_public(item.category),
+        "brand": {"id": item.brand.id, "name": item.brand.name} if item.brand else None,
         # Display names, not the legacy rows: the catalog's spelling when
         # the item is linked (see catalog.resolver.display_product_name).
         "product": _named(item.product_id, display_product_name(item)),
         "product_variant": _named(item.product_variant_id, display_variant_name(item)),
+    }
+
+
+def _category_public(item_category):
+    """The nested shape the public page reads, without the rows' user_id."""
+    if not item_category:
+        return None
+    shared = item_category.category
+    return {
+        "id": item_category.id,
+        "category_id": item_category.category_id,
+        "sort_order": item_category.sort_order,
+        "category": {"id": shared.id, "name": shared.name} if shared else None,
     }
 
 

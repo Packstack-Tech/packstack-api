@@ -48,49 +48,6 @@ def _enforce_trip_limit(user: User):
             402, "Free accounts include three gear lists. Upgrade to Pro for unlimited.")
 
 
-@route.get("")
-def fetch():
-    now = datetime.datetime.utcnow()
-    trips = db.session.query(Trip).filter(
-        Trip.end_date != None,
-        Trip.end_date <= now,
-        Trip.removed == False,
-        Trip.published == True
-    ).order_by(Trip.end_date.desc()).limit(35).all()
-
-    return trips
-
-
-@route.get("/info/{trip_id}")
-def fetch_info(trip_id: str):
-    try:
-        uuid_val = uuid_module.UUID(trip_id)
-        trip = db.session.query(Trip).filter_by(uuid=uuid_val).first()
-    except ValueError:
-        try:
-            trip = db.session.query(Trip).filter_by(id=int(trip_id)).first()
-        except (ValueError, TypeError):
-            raise HTTPException(400, "Invalid trip identifier.")
-
-    if not trip:
-        raise HTTPException(404, "Trip not found.")
-
-    user = db.session.query(User.username,
-                            User.unit_distance,
-                            User.unit_temperature,
-                            User.unit_weight).filter_by(id=trip.user_id).first()
-
-    if not user:
-        raise HTTPException(404, "Trip owner not found.")
-
-    packs = db.session.query(Pack).filter_by(trip_id=trip.id).all()
-    return {
-        "trip": trip,
-        "packs": packs,
-        "user": user._asdict()
-    }
-
-
 PUBLIC_TRIP_FIELDS = (
     "id", "uuid", "title", "location", "start_date", "end_date",
     "temp_min", "temp_max", "temp_category", "distance",
@@ -118,11 +75,10 @@ def _public_packs_query(trip_id: int):
 @route.get("/public/{trip_id}")
 def fetch_public(trip_id: str, response: Response):
     """Everything the public pack page needs in one round trip: trip header,
-    owner display units, and the packs in their public shape. Replaces the
-    /meta + /pack/trip/{id}/public pair so the page can render server-side
-    without a client-side fetch after hydration.
+    owner display units, and the packs in their public shape, so the page can
+    render server-side without a client-side fetch after hydration.
     """
-    trip = _resolve_trip(trip_id)
+    trip = _resolve_public_trip(trip_id)
 
     user = db.session.query(User.username,
                             User.unit_distance,
@@ -144,46 +100,26 @@ def fetch_public(trip_id: str, response: Response):
     }
 
 
-@route.get("/meta/{trip_id}")
-def fetch_meta(trip_id: str):
-    try:
-        uuid_val = uuid_module.UUID(trip_id)
-        trip = db.session.query(Trip).filter_by(uuid=uuid_val).first()
-    except ValueError:
-        try:
-            trip = db.session.query(Trip).filter_by(id=int(trip_id)).first()
-        except (ValueError, TypeError):
-            raise HTTPException(400, "Invalid trip identifier.")
+def _resolve_public_trip(trip_id: str) -> Trip:
+    """Look up a trip for an anonymous reader, by the uuid in its share link.
 
-    if not trip:
+    Holding the uuid is what grants access, so `published` is not consulted:
+    the clients have never set it, and links to unpublished trips are out in
+    the wild. Integer ids are sequential, so accepting them would let anyone
+    walk every trip.
+
+    Every miss is the same 404, so a response never confirms that an id exists.
+    """
+    try:
+        trip_uuid = uuid_module.UUID(trip_id)
+    except ValueError:
         raise HTTPException(404, "Trip not found.")
 
-    user = db.session.query(User.username,
-                            User.unit_distance,
-                            User.unit_temperature,
-                            User.unit_weight).filter_by(id=trip.user_id).first()
-
-    if not user:
-        raise HTTPException(404, "Trip owner not found.")
-
-    return {
-        "trip": trip,
-        "user": user._asdict()
-    }
-
-
-def _resolve_trip(trip_id: str) -> Trip:
-    """Look up a trip by public uuid or numeric id, as the share URLs do."""
-    try:
-        uuid_val = uuid_module.UUID(trip_id)
-        trip = db.session.query(Trip).filter_by(uuid=uuid_val).first()
-    except ValueError:
-        try:
-            trip = db.session.query(Trip).filter_by(id=int(trip_id)).first()
-        except (ValueError, TypeError):
-            raise HTTPException(400, "Invalid trip identifier.")
-
-    if not trip or trip.removed:
+    # Clones shared their source's uuid until April 2026: skip deleted copies,
+    # and always settle on the oldest one left.
+    trip = db.session.query(Trip).filter(
+        Trip.uuid == trip_uuid, Trip.removed.isnot(True)).order_by(Trip.id).first()
+    if not trip:
         raise HTTPException(404, "Trip not found.")
     return trip
 
@@ -191,10 +127,10 @@ def _resolve_trip(trip_id: str) -> Trip:
 @route.get("/{trip_id}/ai-review")
 def fetch_ai_review(trip_id: str):
     """Trip + packs + totals as one markdown document for pasting into an AI
-    assistant. Same visibility as /info and /meta (anyone with the link).
+    assistant. Same visibility as /public (anyone with the link).
     Backs the "Copy for AI" button on the public pack page.
     """
-    trip = _resolve_trip(trip_id)
+    trip = _resolve_public_trip(trip_id)
 
     user = db.session.query(User.unit_distance,
                             User.unit_temperature,
@@ -203,7 +139,7 @@ def fetch_ai_review(trip_id: str):
         raise HTTPException(404, "Trip owner not found.")
 
     packs = db.session.query(Pack).filter_by(trip_id=trip.id).order_by(Pack.id).all()
-    public_url = f"https://packstack.io/pack/{trip.uuid or trip.id}"
+    public_url = f"https://packstack.io/pack/{trip.uuid}"
     markdown = build_ai_review_markdown(trip, packs, user, public_url=public_url)
 
     return Response(
@@ -211,20 +147,6 @@ def fetch_ai_review(trip_id: str):
         media_type="text/markdown; charset=utf-8",
         headers={"Cache-Control": "no-store"},
     )
-
-
-@route.get("/sitemap")
-def get_sitemap():
-    trips = db.session.query(Trip.id, Trip.title, Trip.updated_at).filter_by(
-        removed=False, published=True).all()
-
-    data = [{
-        'id': trip.id,
-        'title': trip.title,
-        'updated_at': trip.updated_at
-    } for trip in trips]
-
-    return data
 
 
 class TripType(BaseModel):
@@ -406,8 +328,7 @@ def toggle_publish(trip_id: int, user: User = Depends(authenticate)):
 
 @route.get("/{trip_id}")
 def fetch_one(trip_id: int, user: User = Depends(authenticate)):
-    trip = db.session.query(Trip).options(
-        joinedload(Trip.user)).filter_by(id=trip_id, user_id=user.id).first()
+    trip = db.session.query(Trip).filter_by(id=trip_id, user_id=user.id).first()
     if not trip:
         raise HTTPException(404, "Trip not found.")
     return trip
