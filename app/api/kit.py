@@ -7,6 +7,7 @@ from typing import List
 
 from models.base import User, Kit, KitItem
 from utils.auth import authenticate
+from utils.item_ownership import keep_own_items
 
 logger = logging.getLogger(__name__)
 
@@ -64,7 +65,7 @@ def create_kit(payload: KitType, user: User = Depends(authenticate)):
         logger.exception("Failed to create kit")
         raise HTTPException(400, "An error occurred while creating kit.")
 
-    for item in payload.items:
+    for item in keep_own_items(db.session, user.id, payload.items):
         kit_item = KitItem(
             kit_id=kit.id,
             item_id=item.item_id,
@@ -88,6 +89,9 @@ def update_kit(kit_id: int, payload: KitType, user: User = Depends(authenticate)
     if not kit:
         raise HTTPException(404, "Kit does not exist.")
 
+    items = keep_own_items(db.session, user.id, payload.items,
+                           [ki.item_id for ki in kit.items])
+
     try:
         kit.name = payload.name
         db.session.query(KitItem).filter_by(kit_id=kit.id).delete()
@@ -96,7 +100,7 @@ def update_kit(kit_id: int, payload: KitType, user: User = Depends(authenticate)
         logger.exception("Failed to update kit")
         raise HTTPException(400, "An error occurred while updating kit.")
 
-    for item in payload.items:
+    for item in items:
         kit_item = KitItem(
             kit_id=kit.id,
             item_id=item.item_id,

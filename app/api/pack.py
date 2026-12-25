@@ -11,7 +11,8 @@ from typing import List, Optional
 from models.base import User, Pack, PackItem, PackSnapshot, Trip
 from utils.auth import authenticate
 from utils.consts import FREE_PACKS_PER_TRIP
-from utils.pack_summary import serialize_pack, serialize_pack_public
+from utils.item_ownership import keep_own_items
+from utils.pack_summary import serialize_pack
 from utils.overpack import overpacked_items
 from utils.pack_weight import effective_worn, normalize_worn
 
@@ -94,12 +95,6 @@ def get_user_packs(user: User = Depends(authenticate), limit: int = 100, offset:
     user_packs = db.session.query(Pack).filter_by(
         user_id=user.id).offset(offset).limit(limit).all()
     return user_packs
-
-
-@route.get("/trip/{trip_id}/public")
-def get_trip_packs_public(trip_id: int):
-    trip_packs = db.session.query(Pack).filter_by(trip_id=trip_id).all()
-    return [serialize_pack_public(p) for p in trip_packs]
 
 
 @route.get("/trip/{trip_id}")
@@ -197,7 +192,7 @@ def create_pack(pack: PackType, user: User = Depends(authenticate)):
         logger.exception("Failed to create pack")
         raise HTTPException(400, "An error occurred while creating pack.")
 
-    for item in pack.items:
+    for item in keep_own_items(db.session, user.id, pack.items or []):
         worn_quantity, worn = normalize_worn(item.quantity, item.worn, item.worn_quantity)
         new_item = PackItem(pack_id=new_pack.id,
                             item_id=item.item_id,
@@ -265,6 +260,9 @@ def update_pack(id: int, payload: PackType, user: User = Depends(authenticate)):
     # resend the whole pack (without worn_quantity) on every checklist tick.
     # Read the stored counts first so normalize_worn can keep them.
     stored_worn = {pi.item_id: pi.worn_quantity for pi in pack.items}
+
+    if payload.items is not None:
+        payload.items = keep_own_items(db.session, user.id, payload.items, stored_worn)
 
     def _row(item):
         worn_quantity, worn = normalize_worn(

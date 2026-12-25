@@ -947,28 +947,3 @@ def update(payload: UserUpdate, user: User = Depends(authenticate)):
 @route.get("")
 def fetch(user: User = Depends(authenticate)):
     return user_with_profile(user.id).to_dict()
-
-
-@route.get("/id/{id}")
-def get_profile_by_id(id: int):
-    user = user_with_profile(id)
-
-    if not user:
-        raise HTTPException(404, "User does not exist.")
-
-    return user.to_dict()
-
-
-@route.get("/profile/{username}")
-def get_profile_by_username(username: str):
-    user = db.session.query(User).options(
-        *PROFILE_LOAD_OPTIONS
-    ).filter(func.lower(
-        User.username) == username.strip().lower()).first()
-
-    if not user:
-        raise HTTPException(404, "User does not exist.")
-
-    return user.to_dict()
-
-
