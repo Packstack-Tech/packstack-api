@@ -21,7 +21,9 @@ from models.base import (
     Post, Trip, Image, TripCondition, TripGeography,
     Comment, Follow, LikePost, LikeTrip, LikeComment, LikeImage, Reported,
     HikerProfile, UserAttribution, AdConversion,
+    ItemLog, CategoryBenchmark, PackSnapshot,
 )
+from oauth.models import OAuthAuthorizationCode, OAuthGrant, OAuthToken
 from utils.auth import authenticate, generate_jwt, set_auth_cookie
 from cryptography.hazmat.primitives import serialization
 from utils.username import generate_username
@@ -813,6 +815,20 @@ def delete_account(response: Response, user: User = Depends(authenticate)):
             db.session.query(PackItem).filter(PackItem.item_id.in_(item_ids)).delete(synchronize_session=False)
         db.session.query(Pack).filter_by(user_id=user_id).delete(synchronize_session=False)
 
+        # No foreign key, but it's a copy of the user's packs
+        db.session.query(PackSnapshot).filter_by(user_id=user_id).delete(synchronize_session=False)
+
+        # Other users' rows can point at this user's: replaced_by_id isn't
+        # ownership-checked on item create/update, and older packs could be
+        # attached to a stranger's trip. Unlink those rows, don't delete them.
+        if trip_ids:
+            db.session.query(Pack).filter(Pack.trip_id.in_(trip_ids)).update(
+                {Pack.trip_id: None}, synchronize_session=False)
+        if item_ids:
+            db.session.query(Item).filter(
+                Item.replaced_by_id.in_(item_ids), Item.user_id != user_id,
+            ).update({Item.replaced_by_id: None}, synchronize_session=False)
+
         # Trip associations
         if trip_ids:
             db.session.query(TripCondition).filter(TripCondition.trip_id.in_(trip_ids)).delete(synchronize_session=False)
@@ -827,6 +843,12 @@ def delete_account(response: Response, user: User = Depends(authenticate)):
         # Trips
         db.session.query(Trip).filter_by(user_id=user_id).delete(synchronize_session=False)
 
+        # Activity log and lifespan overrides
+        if item_ids:
+            db.session.query(ItemLog).filter(ItemLog.item_id.in_(item_ids)).delete(synchronize_session=False)
+        db.session.query(ItemLog).filter_by(user_id=user_id).delete(synchronize_session=False)
+        db.session.query(CategoryBenchmark).filter_by(user_id=user_id).delete(synchronize_session=False)
+
         # Items, then item categories, then categories
         db.session.query(Item).filter_by(user_id=user_id).delete(synchronize_session=False)
         db.session.query(ItemCategory).filter_by(user_id=user_id).delete(synchronize_session=False)
@@ -838,6 +860,15 @@ def delete_account(response: Response, user: User = Depends(authenticate)):
         # Ad attribution and the conversion log
         db.session.query(AdConversion).filter_by(user_id=user_id).delete(synchronize_session=False)
         db.session.query(UserAttribution).filter_by(user_id=user_id).delete(synchronize_session=False)
+
+        # Connected apps: codes and tokens hang off the grant
+        grant_ids = [r[0] for r in db.session.query(OAuthGrant.id).filter_by(user_id=user_id)]
+        if grant_ids:
+            db.session.query(OAuthAuthorizationCode).filter(
+                OAuthAuthorizationCode.grant_id.in_(grant_ids)).delete(synchronize_session=False)
+            db.session.query(OAuthToken).filter(
+                OAuthToken.grant_id.in_(grant_ids)).delete(synchronize_session=False)
+            db.session.query(OAuthGrant).filter(OAuthGrant.id.in_(grant_ids)).delete(synchronize_session=False)
 
         # Auth artifacts
         db.session.query(EmailVerification).filter_by(user_id=user_id).delete(synchronize_session=False)

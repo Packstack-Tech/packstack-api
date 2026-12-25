@@ -20,6 +20,7 @@ pydantic>=2.12,<3
 # MCP connector (Streamable HTTP server + auth middleware). See app/mcp_server/.
 mcp>=2.2,<3
 uvicorn[standard]
-sentry-sdk
+# 3.x removed the send_default_pii option that app/main.py and app/celery_app.py pass.
+sentry-sdk>=2.71,<3
 celery[redis]
 anthropic
