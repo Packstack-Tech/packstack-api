@@ -36,6 +36,15 @@ def authenticate(*, request: Request, Authorization: str = Header(None)):
     return user
 
 
+def authenticate_optional(*, request: Request, Authorization: str = Header(None)):
+    """The signed-in user, or None: for routes that also serve anonymous
+    readers, where a stale session must not lock anyone out."""
+    try:
+        return authenticate(request=request, Authorization=Authorization)
+    except HTTPException:
+        return None
+
+
 def set_auth_cookie(response: Response, token: str):
     response.set_cookie(
         key="access_token",

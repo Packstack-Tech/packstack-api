@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import Response
 from fastapi_sqlalchemy import db
 from pydantic import BaseModel
-from typing import Optional
+from typing import Literal, Optional
 from sqlalchemy import or_
 from sqlalchemy.orm import joinedload
 
@@ -17,7 +17,7 @@ from models.base import (
 from tasks.enrich_trip import enrich_trip
 from utils.ai_review import build_ai_review_markdown
 from utils.pack_summary import serialize_pack_public
-from utils.auth import authenticate
+from utils.auth import authenticate, authenticate_optional
 from utils.utils import clone_model
 
 logger = logging.getLogger(__name__)
@@ -51,8 +51,31 @@ def _enforce_trip_limit(user: User):
 PUBLIC_TRIP_FIELDS = (
     "id", "uuid", "title", "location", "start_date", "end_date",
     "temp_min", "temp_max", "temp_category", "distance",
-    "daily_elevation_gain", "terrain", "pace", "notes", "published",
+    "daily_elevation_gain", "terrain", "pace", "notes",
 )
+
+
+def _has_ended(trip: Trip) -> bool:
+    """Whether the trip's last day is over everywhere on Earth: a date ends
+    last at UTC-12. A trip without an end date is never known to be over."""
+    today = (datetime.datetime.utcnow() - datetime.timedelta(hours=12)).date()
+    return trip.end_date is not None and trip.end_date < today
+
+
+def _hide_dates(trip: Trip) -> bool:
+    """Public trips are listed, so exact dates would tell strangers when
+    someone is (or will be) away from home. An unlisted link is only seen by
+    people the owner gave it to, and keeps its dates."""
+    return trip.visibility == "public" and not _has_ended(trip)
+
+
+def _public_trip_fields(trip: Trip) -> dict:
+    fields = {k: getattr(trip, k) for k in PUBLIC_TRIP_FIELDS}
+    if _hide_dates(trip):
+        fields["start_date"] = fields["end_date"] = None
+    # The public site's type still has it.
+    fields["published"] = trip.visibility == "public"
+    return fields
 
 
 def _public_packs_query(trip_id: int):
@@ -90,47 +113,60 @@ def fetch_public(trip_id: str, response: Response):
     packs = _public_packs_query(trip.id).all()
 
     # Public, read-only data: let the CDN and browser hold it briefly so a
-    # burst of visitors to a shared link doesn't each hit Postgres.
-    response.headers["Cache-Control"] = "public, max-age=30, s-maxage=60, stale-while-revalidate=300"
+    # burst of visitors to a shared link doesn't each hit Postgres. Kept short,
+    # and never served stale: a cached copy outlives the owner making the trip
+    # private.
+    response.headers["Cache-Control"] = "public, max-age=0, s-maxage=30"
 
     return {
-        "trip": {k: getattr(trip, k) for k in PUBLIC_TRIP_FIELDS},
+        "trip": _public_trip_fields(trip),
         "user": user._asdict(),
         "packs": [serialize_pack_public(p) for p in packs],
     }
 
 
-def _resolve_public_trip(trip_id: str) -> Trip:
-    """Look up a trip for an anonymous reader, by the uuid in its share link.
+def _resolve_public_trip(trip_id: str, viewer: Optional[User] = None) -> Trip:
+    """Look up a trip by the uuid in its share link.
 
-    Holding the uuid is what grants access, so `published` is not consulted:
-    the clients have never set it, and links to unpublished trips are out in
-    the wild. Integer ids are sequential, so accepting them would let anyone
-    walk every trip.
+    Holding the uuid is what grants access, to unlisted and public trips alike.
+    A private one opens only for `viewer`, the signed-in caller, if they own
+    it. Integer ids are sequential, so accepting them would let anyone walk
+    every trip.
 
-    Every miss is the same 404, so a response never confirms that an id exists.
+    Every miss is the same 404, so a response never confirms that a trip exists.
     """
     try:
         trip_uuid = uuid_module.UUID(trip_id)
     except ValueError:
         raise HTTPException(404, "Trip not found.")
 
-    # Clones shared their source's uuid until April 2026: skip deleted copies,
-    # and always settle on the oldest one left.
+    # One trip at most: clones shared their source's uuid until April 2026, but
+    # migrations/trip_visibility.sql gave each its own and made uuid unique.
     trip = db.session.query(Trip).filter(
-        Trip.uuid == trip_uuid, Trip.removed.isnot(True)).order_by(Trip.id).first()
+        Trip.uuid == trip_uuid, Trip.removed.isnot(True)).first()
     if not trip:
+        raise HTTPException(404, "Trip not found.")
+    if trip.visibility == "private" and not (viewer and viewer.id == trip.user_id):
         raise HTTPException(404, "Trip not found.")
     return trip
 
 
+def public_trip_url(trip: Trip) -> Optional[str]:
+    """The trip's share link, or None when it wouldn't open for anyone."""
+    if not trip.uuid or trip.visibility == "private":
+        return None
+    return f"https://packstack.io/pack/{trip.uuid}"
+
+
 @route.get("/{trip_id}/ai-review")
-def fetch_ai_review(trip_id: str):
+def fetch_ai_review(trip_id: str, viewer: Optional[User] = Depends(authenticate_optional)):
     """Trip + packs + totals as one markdown document for pasting into an AI
-    assistant. Same visibility as /public (anyone with the link).
-    Backs the "Copy for AI" button on the public pack page.
+    assistant. Same visibility as /public (anyone with the link), plus the
+    owner's own private trips. Backs "Copy for AI" on the public pack page and
+    in the web and mobile apps.
     """
-    trip = _resolve_public_trip(trip_id)
+    trip = _resolve_public_trip(trip_id, viewer)
+    is_owner = viewer is not None and viewer.id == trip.user_id
 
     user = db.session.query(User.unit_distance,
                             User.unit_temperature,
@@ -139,8 +175,9 @@ def fetch_ai_review(trip_id: str):
         raise HTTPException(404, "Trip owner not found.")
 
     packs = db.session.query(Pack).filter_by(trip_id=trip.id).order_by(Pack.id).all()
-    public_url = f"https://packstack.io/pack/{trip.uuid}"
-    markdown = build_ai_review_markdown(trip, packs, user, public_url=public_url)
+    markdown = build_ai_review_markdown(
+        trip, packs, user, public_url=public_trip_url(trip),
+        hide_dates=not is_owner and _hide_dates(trip))
 
     return Response(
         content=markdown,
@@ -162,7 +199,6 @@ class TripType(BaseModel):
     terrain: Optional[str] = None
     pace: Optional[str] = None
     notes: Optional[str] = None
-    published: Optional[bool] = None
     removed: Optional[bool] = None
 
 
@@ -170,7 +206,8 @@ class TripType(BaseModel):
 def create(payload: TripType, user: User = Depends(authenticate)):
     _enforce_trip_limit(user)
 
-    new_trip = Trip(user_id=user.id, **payload.model_dump(exclude_none=True))
+    new_trip = Trip(user_id=user.id, visibility=user.default_trip_visibility,
+                    **payload.model_dump(exclude_none=True))
 
     try:
         db.session.add(new_trip)
@@ -244,7 +281,8 @@ def clone(trip_id: int, user: User = Depends(authenticate)):
     if not trip:
         raise HTTPException(404, "Trip not found.")
 
-    cloned_trip_data = clone_model(trip, ['title', 'location', 'created_at', 'uuid'])
+    cloned_trip_data = clone_model(
+        trip, ['title', 'location', 'created_at', 'uuid', 'visibility', 'published'])
     cloned_trip = Trip(
         **cloned_trip_data,
         title=f"{trip.title} (Copy)",
@@ -308,15 +346,21 @@ def remove_trip(trip_id: int, user: User = Depends(authenticate)):
         raise HTTPException(400, "An error occurred while deleting trip.")
 
 
-@route.put("/{trip_id}/publish")
-def toggle_publish(trip_id: int, user: User = Depends(authenticate)):
+class VisibilityUpdate(BaseModel):
+    visibility: Literal["private", "unlisted", "public"]
+
+
+@route.put("/{trip_id}/visibility")
+def update_visibility(trip_id: int, payload: VisibilityUpdate, user: User = Depends(authenticate)):
+    """Its own endpoint, not a PUT /trip field, so saving a stale copy of a
+    trip can never make it public again."""
     trip = db.session.query(Trip).filter_by(
         id=trip_id, user_id=user.id).first()
 
-    if not trip:
-        raise HTTPException(403, "Permission denied.")
+    if not trip or trip.removed:
+        raise HTTPException(404, "Trip not found.")
 
-    trip.published = not trip.published
+    trip.visibility = payload.visibility
     try:
         db.session.commit()
         db.session.refresh(trip)

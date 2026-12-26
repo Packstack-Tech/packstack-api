@@ -303,6 +303,7 @@ def register_write_tools(mcp: MCPServer) -> None:
         "user's distance unit; `daily_elevation_gain` in feet for imperial users, meters "
         "otherwise. `terrain`: paved | gravel | rugged | sand | swamp. `pace`: easy | moderate | "
         "fast. `conditions`: cold | moderate | hot. A default pack named 'Main Pack' is created. "
+        "Who can see the trip (`visibility` in the result) follows the user's account setting. "
         "Requires a subscription.",
     )
     async def create_trip(
@@ -326,7 +327,8 @@ def register_write_tools(mcp: MCPServer) -> None:
                                   temperature_low=temperature_low, temperature_high=temperature_high,
                                   distance=distance, daily_elevation_gain=daily_elevation_gain,
                                   terrain=terrain, pace=pace, conditions=conditions, notes=notes)
-            trip = Trip(user_id=caller.user.id, title=title.strip() or (location or "Untitled trip"), **fields)
+            trip = Trip(user_id=caller.user.id, title=title.strip() or (location or "Untitled trip"),
+                        visibility=caller.user.default_trip_visibility, **fields)
             db.session.add(trip)
             db.session.flush()
             db.session.add(Pack(user_id=caller.user.id, trip_id=trip.id, title="Main Pack"))
@@ -402,7 +404,7 @@ def register_write_tools(mcp: MCPServer) -> None:
             gated(_enforce_trip_limit, caller.user)
             source = _own_trip(caller, trip_id)
             data = clone_model(source, ["title", "location", "created_at", "updated_at", "uuid",
-                                        "start_date", "end_date", "enrich_status", "published"])
+                                        "start_date", "end_date", "enrich_status", "visibility", "published"])
             new_trip = Trip(**data, title=title.strip(), location=source.location)
             db.session.add(new_trip)
             db.session.flush()

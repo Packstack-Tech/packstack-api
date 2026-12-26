@@ -12,6 +12,7 @@ import pytest
 from fastapi.testclient import TestClient
 from fastapi_sqlalchemy import db
 from sqlalchemy import null
+from sqlalchemy.exc import IntegrityError
 
 import main
 from models.base import Brand, Category, Item, ItemCategory, Pack, PackItem, Trip, User
@@ -121,15 +122,12 @@ def test_removed_trip_is_404(client):
         assert client.get(url).status_code == 404, url
 
 
-def test_shared_uuid_skips_a_removed_clone(client):
-    """Clones used to copy the uuid; deleting one must not kill the other's link."""
+def test_two_trips_cannot_share_a_uuid(client):
+    """Clones used to copy it, so one link could answer for two trips."""
     shared = uuid.uuid4()
-    make_trip(uuid=shared, removed=True)
-    live = make_trip(uuid=shared)
     make_trip(uuid=shared)
-    r = client.get(f"/trip/public/{shared}")
-    assert r.status_code == 200
-    assert r.json()["trip"]["id"] == live["id"]
+    with pytest.raises(IntegrityError):
+        make_trip(uuid=shared)
 
 
 # --- integer ids -------------------------------------------------------------

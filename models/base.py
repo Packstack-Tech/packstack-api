@@ -3,7 +3,7 @@ import uuid
 
 from random import choice
 
-from sqlalchemy import Boolean, Column, DDL, ForeignKey, Index, Integer, JSON, DATE, String, DateTime, Text, TIMESTAMP, func, \
+from sqlalchemy import Boolean, CheckConstraint, Column, DDL, ForeignKey, Index, Integer, JSON, DATE, String, DateTime, Text, TIMESTAMP, func, \
     Numeric, UniqueConstraint, UUID, event
 from sqlalchemy.ext.declarative import declarative_base, declared_attr
 from sqlalchemy.ext.hybrid import hybrid_property
@@ -85,6 +85,15 @@ class User(Base):
     overpack_include_consumables = Column(Boolean, default=True, nullable=False,
                                           server_default="true")
 
+    # The visibility new trips start with (Trip.visibility). Copies of a trip
+    # don't use it; they start unlisted. See migrations/trip_visibility.sql.
+    default_trip_visibility = Column(String(10), nullable=False, default="unlisted",
+                                     server_default="unlisted")
+
+    # How often the username was changed, which is limited. Not derivable from
+    # UsernameHistory: going back to an old name removes its row.
+    username_changes = Column(Integer, nullable=False, default=0, server_default="0")
+
     # Social profiles
     instagram_url = Column(String(500))
     facebook_url = Column(String(500))
@@ -106,6 +115,10 @@ class User(Base):
     # Emails are unique ignoring case. See migrations/lowercase_emails.sql.
     __table_args__ = (
         Index("uq_user_email_lower", func.lower(email), unique=True),
+        # Likewise usernames. See migrations/usernames.sql.
+        Index("uq_user_username_lower", func.lower(username), unique=True),
+        CheckConstraint("default_trip_visibility IN ('private', 'unlisted', 'public')",
+                        name="ck_user_default_trip_visibility"),
     )
 
     # Relationships
@@ -143,6 +156,8 @@ class User(Base):
         return {
             "id": self.id,
             "username": self.username,
+            "username_changes": self.username_changes,
+            "default_trip_visibility": self.default_trip_visibility,
             "email": self.email,
             "display_name": self.display_name,
             "avatar": self.avatar,
@@ -611,6 +626,14 @@ class Trip(Base):
     notes = Column(String(2500))
     trail_system = Column(String(20))
     enrich_status = Column(String(20))
+    # private: owner only | unlisted: anyone with the uuid link |
+    # public: unlisted, and may be listed on the owner's public profile.
+    # New trips get the owner's default_trip_visibility; after that it changes
+    # through PUT /trip/{id}/visibility only.
+    visibility = Column(String(10), nullable=False, default="unlisted",
+                        server_default="unlisted")
+    # Retired, replaced by visibility. Never written; still in the owner's trip
+    # responses because released mobile builds have it in their types.
     published = Column(Boolean, default=False)
     removed = Column(Boolean, default=False)
 
@@ -618,6 +641,12 @@ class Trip(Base):
         DateTime, default=datetime.datetime.utcnow, nullable=False)
     updated_at = Column(TIMESTAMP, server_default=func.now())
 
+    # See migrations/trip_visibility.sql.
+    __table_args__ = (
+        CheckConstraint("visibility IN ('private', 'unlisted', 'public')",
+                        name="ck_trip_visibility"),
+        Index("uq_trip_uuid", "uuid", unique=True),
+    )
 
 
 class Condition(Base):
@@ -761,6 +790,20 @@ class AuthOtp(Base):
     is_registration = Column(Boolean, default=False, nullable=False)
     expires_at = Column(DateTime, nullable=False)
     created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
+
+
+class UsernameHistory(Base):
+    """A username its owner has given up. Reserved for them, so links to the
+    old name can redirect and nobody else can take it over.
+    See api/migrations/usernames.sql."""
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("user.id"), nullable=False, index=True)
+    username = Column(String(15), nullable=False)
+    created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
+
+    __table_args__ = (
+        Index("uq_usernamehistory_username_lower", func.lower(username), unique=True),
+    )
 
 
 class UserAttribution(Base):

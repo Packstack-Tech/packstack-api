@@ -357,13 +357,18 @@ def _call(client, token, name, args):
     return r.json()["result"]
 
 
-def _set_subscribed(user_id, value):
+def _update_user(user_id, **fields):
     from fastapi_sqlalchemy import db
     from models.base import User
     with db():
         u = db.session.get(User, user_id)
-        u.is_subscribed = value
+        for key, value in fields.items():
+            setattr(u, key, value)
         db.session.commit()
+
+
+def _set_subscribed(user_id, value):
+    _update_user(user_id, is_subscribed=value)
 
 
 def test_read_token_gets_403_step_up_on_write_tool(client, user):
@@ -400,7 +405,8 @@ def test_subscriber_full_write_flow(client, user):
     me = _call(client, token, "get_me", {})["structuredContent"]
     assert me["subscribed"] is True and "packstack:write" in me["connection_scopes"]
 
-    # --- trips
+    # --- trips; new ones start with the account's visibility, copies unlisted
+    _update_user(user["id"], default_trip_visibility="private")
     res = _call(client, token, "create_trip", {
         "title": "Wind River High Route", "location": "Wind River Range, WY",
         "start_date": "2026-08-10", "end_date": "2026-08-15",
@@ -409,6 +415,7 @@ def test_subscriber_full_write_flow(client, user):
     })
     assert res.get("isError") is not True, res
     trip = res["structuredContent"]["trip"]
+    assert trip["visibility"] == "private" and trip["public_url"] is None
     assert trip["nights"] == 5 and trip["temperature_low"]["fahrenheit"] == 28
     assert abs(trip["distance"]["miles"] - 80) < 0.1          # stored as km, echoed back in miles
     assert abs(trip["daily_elevation_gain"]["feet_per_day"] - 2500) < 2
@@ -507,6 +514,7 @@ def test_subscriber_full_write_flow(client, user):
     res = _call(client, token, "clone_trip", {"trip_id": trip_id, "title": "WRHR 2027"})
     assert res.get("isError") is not True, res
     assert len(res["structuredContent"]["packs"]) == 2
+    assert res["structuredContent"]["trip"]["visibility"] == "unlisted"
     trips = _call(client, token, "list_trips", {"search": "WRHR"})["structuredContent"]["trips"]
     assert trips and trips[0]["pack_count"] == 2
 

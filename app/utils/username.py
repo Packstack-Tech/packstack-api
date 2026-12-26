@@ -1,4 +1,4 @@
-"""Server-side username generation.
+"""Usernames: generating them, and the rules for choosing one.
 
 Usernames are public: the shared-trip endpoint returns the owner's username to
 anyone with the link. They must therefore not be derived from the email
@@ -17,11 +17,51 @@ Budget, worst case: 5 (adjective) + 1 (hyphen) + 6 (noun) + 3 (digits) = 15.
 """
 
 import logging
+import re
 import secrets
 
 logger = logging.getLogger(__name__)
 
+USERNAME_MIN_LENGTH = 3
 USERNAME_MAX_LENGTH = 15
+
+# Per account, ever. Old names stay reserved for whoever gave them up.
+MAX_USERNAME_CHANGES = 3
+
+# Safe as a URL path segment. No dots, so a name can't look like a file
+# ("robots.txt"). Accounts from before these rules may hold names that break
+# them; they apply only when a name is chosen.
+_USERNAME = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9_-]*[A-Za-z0-9])?")
+
+# Compared without case, hyphens or underscores.
+RESERVED_USERNAMES = frozenset("""
+    about account accounts admin administrator anonymous api app apps assets
+    auth billing blog careers contact dashboard deleted developer developers
+    discover docs download edit explore faq feed feedback follow followers
+    following gear help hiker hikers home inventory item items kit kits learn
+    legal login logout mail me moderator mods news notifications null oauth
+    official onboarding pack packs pricing privacy profile profiles public
+    register reviews root search security settings shop signin signout signup
+    sitemap staff static status store subscribe support system team terms
+    tools trip trips undefined unknown user username users webmaster www
+""".split())
+
+
+def username_format_error(username: str) -> str | None:
+    """Why this can't be used as a username, or None if its format is fine."""
+    if len(username) < USERNAME_MIN_LENGTH:
+        return f"Username must be at least {USERNAME_MIN_LENGTH} characters."
+    if len(username) > USERNAME_MAX_LENGTH:
+        return f"Username cannot exceed {USERNAME_MAX_LENGTH} characters."
+    if not _USERNAME.fullmatch(username):
+        return ("Use only letters, numbers, hyphens and underscores, starting "
+                "and ending with a letter or number.")
+    return None
+
+
+def is_reserved(username: str) -> bool:
+    bare = re.sub(r"[-_]", "", username.lower())
+    return bare in RESERVED_USERNAMES or "packstack" in bare
 
 # Outdoor-flavoured and deliberately neutral -- no word here should read as a
 # judgement about the person carrying it. Kept to <=5 characters.

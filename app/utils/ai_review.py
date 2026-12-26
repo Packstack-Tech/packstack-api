@@ -125,7 +125,12 @@ def _trip_nights(trip) -> Optional[int]:
     return None
 
 
-def _trip_rows(trip, user) -> list:
+def _fmt_length(nights: int) -> str:
+    days = nights + 1
+    return f"{days} day{'s' if days != 1 else ''}, {nights} night{'s' if nights != 1 else ''}"
+
+
+def _trip_rows(trip, user, hide_dates: bool = False) -> list:
     """(label, value) pairs for the trip header, only for fields that are set."""
     imperial_distance = (getattr(user, "unit_distance", "MI") or "MI") == "MI"
     fahrenheit = (getattr(user, "unit_temperature", "F") or "F") == "F"
@@ -136,11 +141,13 @@ def _trip_rows(trip, user) -> list:
 
     start, end = _fmt_date(trip.start_date), _fmt_date(trip.end_date)
     nights = _trip_nights(trip)
-    if start:
+    if hide_dates:
+        if nights is not None:
+            rows.append(("Length", _fmt_length(nights)))
+    elif start:
         dates = start if not end or end == start else f"{start} – {end}"
         if nights is not None:
-            days = nights + 1
-            dates += f" ({days} day{'s' if days != 1 else ''}, {nights} night{'s' if nights != 1 else ''})"
+            dates += f" ({_fmt_length(nights)})"
         rows.append(("Dates", dates))
 
     if trip.distance:
@@ -284,13 +291,15 @@ def _pack_section(pack, heading_level: int, include_totals: bool) -> list:
 # Entry point
 # ---------------------------------------------------------------------------
 
-def build_ai_review_markdown(trip, packs: list, user, public_url: Optional[str] = None) -> str:
+def build_ai_review_markdown(trip, packs: list, user, public_url: Optional[str] = None,
+                             hide_dates: bool = False) -> str:
     """Return the full markdown document for a trip and its packs.
 
     `user` only needs `.unit_distance` and `.unit_temperature` (the trip
     owner's display preferences); `.overpack_include_consumables` is read
     when present. Packs with no items are still listed so the
-    reviewer knows they exist.
+    reviewer knows they exist. `hide_dates` gives the trip's length instead
+    of its dates.
     """
     title = trip.location or trip.title
     lines = [f"# Gear list: {title}", ""]
@@ -310,7 +319,7 @@ def build_ai_review_markdown(trip, packs: list, user, public_url: Optional[str] 
 
     # Trip details -----------------------------------------------------
     lines += ["## Trip details", ""]
-    rows = _trip_rows(trip, user)
+    rows = _trip_rows(trip, user, hide_dates)
     if rows:
         lines += [f"- **{label}:** {value}" for label, value in rows]
     else:

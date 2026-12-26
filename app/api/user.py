@@ -9,7 +9,8 @@ import jwt as pyjwt
 import requests as http_requests
 from fastapi import APIRouter, Depends, File, HTTPException, Response, UploadFile
 from fastapi_sqlalchemy import db
-from sqlalchemy import func, or_
+from sqlalchemy import func, or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import selectinload
 from pydantic import BaseModel
 from google.oauth2 import id_token as google_id_token
@@ -22,12 +23,13 @@ from models.base import (
     Post, Trip, Image, TripCondition, TripGeography,
     Comment, Follow, LikePost, LikeTrip, LikeComment, LikeImage, Reported,
     HikerProfile, UserAttribution, AdConversion,
-    ItemLog, CategoryBenchmark, PackSnapshot,
+    ItemLog, CategoryBenchmark, PackSnapshot, UsernameHistory,
 )
 from oauth.models import OAuthAuthorizationCode, OAuthGrant, OAuthToken
 from utils.auth import authenticate, generate_jwt, set_auth_cookie
 from cryptography.hazmat.primitives import serialization
-from utils.username import generate_username
+from utils.profile import PROFILE_FIELDS, InvalidProfile, clean_profile_field
+from utils.username import MAX_USERNAME_CHANGES, generate_username, is_reserved, username_format_error
 from utils.consts import (
     DEVELOPMENT, GOOGLE_CLIENT_IDS, APPLE_CLIENT_IDS, REVIEW_EMAIL, REVIEW_OTP,
     APPLE_KEY_ID, APPLE_TEAM_ID, APPLE_PRIVATE_KEY, GOOGLE_CLIENT_SECRET,
@@ -222,13 +224,7 @@ def send_otp(payload: SendOtpPayload):
         if username and len(username) > 15:
             raise HTTPException(400, "Username cannot exceed 15 characters.")
 
-        clash = (func.lower(User.email) == email)
-        if username:
-            clash = clash | (func.lower(User.username) == username.lower())
-
-        existing = db.session.query(User).filter(clash).first()
-
-        if existing:
+        if user_by_email(email) or (username and not _username_available(username)):
             raise HTTPException(409, "Email or username is already registered.")
     else:
         user = user_by_email(email)
@@ -291,15 +287,29 @@ class OnboardingPayload(BaseModel):
     units: Optional[OnboardingUnitsPayload] = None
 
 
-def _username_taken(candidate: str) -> bool:
-    """Availability check passed to generate_username.
+def _username_taken(candidate: str, by_other_than: Optional[int] = None) -> bool:
+    """Whether an account has this username, or gave it up and still holds it.
+    With `by_other_than`, that user's own names don't count.
 
     Advisory only. Two registrations can draw the same name between this check
     and the insert; the unique index is what actually guarantees it, and the
     caller reports that as a normal registration failure.
     """
-    return db.session.query(User.id).filter(
-        func.lower(User.username) == candidate.lower()).first() is not None
+    name = candidate.lower()
+    # One statement, so a name moving from user to usernamehistory in between
+    # can't be missed by both halves.
+    return db.session.query(
+        select(User.id).where(
+            func.lower(User.username) == name,
+            User.id.is_distinct_from(by_other_than)).exists()
+        | select(UsernameHistory.id).where(
+            func.lower(UsernameHistory.username) == name,
+            UsernameHistory.user_id.is_distinct_from(by_other_than)).exists()
+    ).scalar()
+
+
+def _username_available(username: str, user_id: Optional[int] = None) -> bool:
+    return not is_reserved(username) and not _username_taken(username, user_id)
 
 
 def apply_onboarding(user: User, onboarding: Optional[OnboardingPayload]):
@@ -457,15 +467,13 @@ def verify_otp(payload: VerifyOtpPayload, response: Response):
         # Reject a taken email regardless; only check the username when the
         # client actually chose one. A generated name is checked as it is
         # drawn, so re-checking it here would be redundant.
-        clash = (func.lower(User.email) == email)
-        if username:
-            clash = clash | (func.lower(User.username) == username.lower())
-
-        existing = db.session.query(User).filter(clash).first()
-        if existing:
+        if user_by_email(email) or (username and not _username_available(username)):
             raise HTTPException(409, "Email or username is already registered.")
 
-        if not username:
+        # Released app builds accept any characters. One that wouldn't work in a
+        # profile URL is swapped for a generated name, which can be changed
+        # later, rather than failing a sign-up those builds can't explain.
+        if not username or username_format_error(username):
             username = generate_username(_username_taken)
 
         new_user = User(email=email, username=username, password=None, email_verified=True)
@@ -874,6 +882,9 @@ def delete_account(response: Response, user: User = Depends(authenticate)):
                 OAuthToken.grant_id.in_(grant_ids)).delete(synchronize_session=False)
             db.session.query(OAuthGrant).filter(OAuthGrant.id.in_(grant_ids)).delete(synchronize_session=False)
 
+        # Old usernames, which frees them
+        db.session.query(UsernameHistory).filter_by(user_id=user_id).delete(synchronize_session=False)
+
         # Auth artifacts
         db.session.query(EmailVerification).filter_by(user_id=user_id).delete(synchronize_session=False)
         db.session.query(AuthOtp).filter(AuthOtp.email == email).delete(synchronize_session=False)
@@ -897,6 +908,8 @@ def delete_account(response: Response, user: User = Depends(authenticate)):
 
 
 class UserUpdate(BaseModel):
+    """Omitted and null fields are left alone, as clients have always been able
+    to rely on. An empty string clears a profile field (PROFILE_FIELDS)."""
     display_name: Optional[str] = None
     email: Optional[str] = None
     bio: Optional[str] = None
@@ -908,6 +921,7 @@ class UserUpdate(BaseModel):
     # exclude_none dump below already guarantees for clients that predate it.
     overpack_mode: Optional[Literal["off", "warn", "block"]] = None
     overpack_include_consumables: Optional[bool] = None
+    default_trip_visibility: Optional[Literal["private", "unlisted", "public"]] = None
     facebook_url: Optional[str] = None
     instagram_url: Optional[str] = None
     youtube_url: Optional[str] = None
@@ -917,6 +931,7 @@ class UserUpdate(BaseModel):
 
 
 # Fields RevenueCat or Resend hold a copy of (utils/user_sync.py).
+# They also hold the username, which has its own endpoint.
 SYNCED_PROFILE_FIELDS = ("email", "display_name")
 
 
@@ -924,6 +939,13 @@ SYNCED_PROFILE_FIELDS = ("email", "display_name")
 def update(payload: UserUpdate, user: User = Depends(authenticate)):
     fields = payload.model_dump(exclude_none=True)
     before = {key: getattr(user, key) for key in SYNCED_PROFILE_FIELDS}
+
+    try:
+        for key in PROFILE_FIELDS:
+            if key in fields:
+                fields[key] = clean_profile_field(key, fields[key])
+    except InvalidProfile as e:
+        raise HTTPException(400, str(e))
 
     if "email" in fields:
         fields["email"] = normalize_email(fields["email"])
@@ -948,6 +970,70 @@ def update(payload: UserUpdate, user: User = Depends(authenticate)):
         enqueue_user_sync(user.id, previous_email=before["email"] if email_changed else None)
 
     return user_with_profile(user.id).to_dict()
+
+
+@route.get("/username-available")
+def username_available(username: str = "", user: User = Depends(authenticate)):
+    """For checking as the user types. `reason` is for showing to them."""
+    username = username.strip()
+    if username.lower() == user.username.lower():
+        return {"available": True, "reason": None}
+    if user.username_changes >= MAX_USERNAME_CHANGES:
+        return {"available": False, "reason": USERNAME_LIMIT_REACHED}
+    reason = username_format_error(username)
+    if not reason and not _username_available(username, user.id):
+        reason = USERNAME_TAKEN
+    return {"available": reason is None, "reason": reason}
+
+
+USERNAME_TAKEN = "That username isn't available."
+USERNAME_LIMIT_REACHED = (
+    f"You've changed your username {MAX_USERNAME_CHANGES} times, which is the limit. "
+    "Email support@packstack.io if you need to change it again.")
+
+
+class UsernameUpdate(BaseModel):
+    username: str
+
+
+@route.put("/username")
+def update_username(payload: UsernameUpdate, user: User = Depends(authenticate)):
+    """Change the username. The old one stays reserved for this user, who can
+    also switch back to it. Every change counts toward MAX_USERNAME_CHANGES,
+    or one account could reserve any number of names."""
+    user_id = user.id
+    username = payload.username.strip()
+    # Locked, so two changes at once can't both start from the same old name.
+    user = db.session.query(User).filter_by(id=user_id).populate_existing().with_for_update().one()
+    old = user.username
+    if username == old:
+        return user_with_profile(user_id).to_dict()
+
+    if user.username_changes >= MAX_USERNAME_CHANGES:
+        raise HTTPException(403, USERNAME_LIMIT_REACHED)
+    error = username_format_error(username)
+    if error:
+        raise HTTPException(400, error)
+
+    try:
+        if username.lower() != old.lower():
+            if not _username_available(username, user_id):
+                raise HTTPException(409, USERNAME_TAKEN)
+            db.session.query(UsernameHistory).filter(
+                UsernameHistory.user_id == user_id,
+                func.lower(UsernameHistory.username) == username.lower(),
+            ).delete(synchronize_session=False)
+            db.session.add(UsernameHistory(user_id=user_id, username=old))
+        user.username = username
+        user.username_changes += 1
+        db.session.commit()
+    except IntegrityError:
+        # Someone took it between the check and the write.
+        db.session.rollback()
+        raise HTTPException(409, USERNAME_TAKEN)
+
+    enqueue_user_sync(user_id)
+    return user_with_profile(user_id).to_dict()
 
 
 @route.get("")

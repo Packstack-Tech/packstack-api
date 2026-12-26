@@ -17,7 +17,7 @@ from models.base import (
     EmailVerification, Follow, Geography, HikerProfile, Image, Item, ItemCategory,
     ItemLog, Kit, KitItem, LikeComment, LikeImage, LikePost, LikeTrip, Pack,
     PackItem, PackSnapshot, Post, Reported, Trip, TripCondition, TripGeography,
-    User, UserAttribution,
+    User, UserAttribution, UsernameHistory,
 )
 from oauth.models import OAuthAuthorizationCode, OAuthClient, OAuthGrant, OAuthToken
 from utils.auth import generate_jwt
@@ -132,6 +132,7 @@ def account(uid):
     return [add(EmailVerification(uid)),
             add(AuthOtp(email=email, otp_code="123456", expires_at=NOW)),
             add(UserAttribution(user_id=uid, gclid="x")),
+            add(UsernameHistory(user_id=uid, username=f"old{secrets.token_hex(4)}")),
             add(AdConversion(user_id=uid, kind="sign_up", transaction_id=f"signup-{uid}",
                              event_at=NOW))]
 

@@ -28,7 +28,7 @@ from utils.ai_review import build_ai_review_markdown
 from utils.overpack import overpacked_items
 from utils.pack_weight import effective_worn, pack_quantity, split_weight
 from utils.consts import FREE_TIER_UNLIMITED, FREE_PACKS_PER_TRIP
-from api.trip import FREE_TRIP_LIMIT, count_trips_toward_limit
+from api.trip import FREE_TRIP_LIMIT, count_trips_toward_limit, public_trip_url
 
 READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
 
@@ -68,7 +68,8 @@ def _trip_header(trip: Trip, user: User) -> dict[str, Any]:
 
     return {
         "trip_id": trip.id,
-        "public_url": f"https://packstack.io/pack/{trip.uuid}" if trip.uuid else None,
+        "visibility": trip.visibility,
+        "public_url": public_trip_url(trip),
         "title": trip.title,
         "location": trip.location,
         "start_date": trip.start_date.isoformat() if trip.start_date else None,
@@ -259,7 +260,7 @@ def register_read_tools(mcp: MCPServer) -> None:
             packs = _packs_query(trip.id).all()
             if format == "markdown":
                 md = build_ai_review_markdown(trip, packs, caller.user,
-                                              public_url=f"https://packstack.io/pack/{trip.uuid}" if trip.uuid else None)
+                                              public_url=public_trip_url(trip))
                 return {"trip_id": trip.id, "format": "markdown", "markdown": md}
             all_items = [pi for p in packs for pi in p.items]
             flagged = overpacked_items(packs, include_consumables=caller.user.overpack_include_consumables)

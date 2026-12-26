@@ -345,7 +345,8 @@ def generate_pack(pack_id: int, user: User = Depends(authenticate)):
     if not pack:
         raise HTTPException(404, "Pack does not exist.")
 
-    trip = Trip(user_id=user.id, title=pack.title, location=pack.title)
+    trip = Trip(user_id=user.id, title=pack.title, location=pack.title,
+                visibility=user.default_trip_visibility)
     try:
         db.session.add(trip)
         db.session.flush()
